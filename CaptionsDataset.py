@@ -2,6 +2,7 @@ import clip
 import torch
 import pickle
 import random
+import json
 from typing import Tuple
 from torch.utils.data import Dataset
 from transformers import AutoTokenizer
@@ -58,6 +59,18 @@ class CaptionsDataset(Dataset):
         else:
             self.captions_clip_tokens = []
 
+        self.use_ilr = getattr(args, 'use_ilr', False)
+        self.k = getattr(args, 'k', 5)
+        self.rt_captions = None
+        if self.use_ilr:
+            if not self.using_clip_features:
+                raise ValueError('ILR training currently requires --using_clip_features so neighbor features can be indexed.')
+            rt_path = getattr(args, 'rt_path', '')
+            if not rt_path:
+                raise ValueError('Please provide --rt_path when --use_ilr is enabled.')
+            with open(rt_path, 'r') as infile:
+                self.rt_captions = json.load(infile)
+
         for caption_with_entities in captions_with_entities:
             if self.using_clip_features:
                 temp_detected_entities, temp_caption, temp_clip_features = caption_with_entities
@@ -71,6 +84,9 @@ class CaptionsDataset(Dataset):
             # captions_lm_tokens are used for auto-regressive training, while captions_clip_tokens are accounted as image features during text-only training
             self.captions_lm_tokens.append(torch.tensor(tokenizer.encode(temp_caption), dtype = torch.int64)) # dtype = int64, size = (n_seq,)
             captions_lm_lengths.append(len(self.captions_lm_tokens[-1]))
+
+        if self.use_ilr:
+            self.caption_feature_map = {cap.rstrip(): feat for _, cap, feat in captions_with_entities}
 
         self.captions_lm_lengths = torch.tensor(captions_lm_lengths, dtype = torch.float32)
         self.max_length_per_caption = min(int(self.captions_lm_lengths.mean() + 10 * self.captions_lm_lengths.std()), int(self.captions_lm_lengths.max()))
@@ -126,13 +142,24 @@ class CaptionsDataset(Dataset):
         discrete_tokens = None
         if self.args.using_hard_prompt:
             discrete_tokens = parse_entities(self.args, self.tokenizer, [detected_entities], self.stopwords, self.people_vocabs, self.objects_vocabs)[0]
-        return  self.args, captions_clip, captions_gpt_tokens, masks, discrete_tokens
+
+        neighbor_feats = None
+        if self.use_ilr:
+            key = self.captions[item].rstrip()
+            neighbors = self.rt_captions.get(key, [])
+            neighbors = neighbors[:self.k]
+            if len(neighbors) < self.k:
+                neighbors = neighbors + [key] * (self.k - len(neighbors))
+            mapped = [self.caption_feature_map.get(n.rstrip(), captions_clip) for n in neighbors]
+            neighbor_feats = torch.stack(mapped)
+
+        return  self.args, captions_clip, captions_gpt_tokens, masks, discrete_tokens, neighbor_feats
 
 
 def collate(batch):
     batch_size = len(batch)
     args = batch[0][0]
-    _, captions_clip, captions_gpt_tokens, masks, discrete_tokens = zip(*batch)
+    _, captions_clip, captions_gpt_tokens, masks, discrete_tokens, neighbor_feats = zip(*batch)
     captions_clip = torch.stack(captions_clip)
     captions_gpt_tokens = torch.stack(captions_gpt_tokens, dim=0)
     masks =  torch.stack(masks)
@@ -142,4 +169,7 @@ def collate(batch):
         captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length = padding_captions(args, captions_gpt_tokens, masks, discrete_tokens)
     else:
         captions_gpt_tokens, captions_tokens_for_loss, masks = padding_captions(args, captions_gpt_tokens, masks)
-    return captions_clip, captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length
+    stacked_neighbor_feats = None
+    if getattr(args, 'use_ilr', False):
+        stacked_neighbor_feats = torch.stack(neighbor_feats)
+    return captions_clip, captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length, stacked_neighbor_feats

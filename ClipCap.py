@@ -4,6 +4,28 @@ import torch.nn.functional as nnf
 from typing import Tuple, Optional, List
 from transformers import GPT2LMHeadModel
 
+def feature_aggregation(
+    target_feat: torch.Tensor,
+    neighbor_feats: torch.Tensor,
+    w1: float = 0.8,
+    w2: float = 0.2,
+    noise_std: float = 0.0,
+) -> torch.Tensor:
+    """
+    Args:
+        target_feat: (batch, clip_hidden_size)
+        neighbor_feats: (batch, k, clip_hidden_size)
+    Return:
+        fused features with shape (batch, clip_hidden_size)
+    """
+    neighbor_mean = torch.mean(neighbor_feats, dim=1)
+    target_feat = nnf.normalize(target_feat, dim=-1)
+    neighbor_mean = nnf.normalize(neighbor_mean, dim=-1)
+    fused_feat = w1 * target_feat + w2 * neighbor_mean
+    if noise_std > 0:
+        fused_feat = fused_feat + torch.randn_like(fused_feat) * noise_std
+    return nnf.normalize(fused_feat, dim=-1)
+
 class MlpTransformer(nn.Module):
 
     def __init__(
@@ -173,7 +195,11 @@ class ClipCaptionModel(nn.Module):
         num_heads: int = 8,
         gpt_type: str = 'gpt2',
         soft_prompt_first: bool = False,
-        only_hard_prompt: bool = False
+        only_hard_prompt: bool = False,
+        use_ilr: bool = False,
+        ilr_w1: float = 0.8,
+        ilr_w2: float = 0.2,
+        ilr_noise_std: float = 0.0
     ) -> None:
         """
         Args:
@@ -193,6 +219,10 @@ class ClipCaptionModel(nn.Module):
         self.gpt, self.gpt_hidden_size  = get_language_mode(gpt_type)
         self.mapping_network = MappingNetwork(clip_project_length, clip_hidden_size, continuous_length, self.gpt_hidden_size, num_layers, num_heads)
         self.gpt_type = gpt_type
+        self.use_ilr = use_ilr
+        self.ilr_w1 = ilr_w1
+        self.ilr_w2 = ilr_w2
+        self.ilr_noise_std = ilr_noise_std
     
     def word_embed(self, caption_tokens):
         if 'gpt' in self.gpt_type:
@@ -207,6 +237,7 @@ class ClipCaptionModel(nn.Module):
         caption_tokens: torch.Tensor,
         hard_prompts_length: Optional[List] = None,
         mask: Optional[torch.Tensor] = None,
+        neighbor_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """
         Args:
@@ -218,6 +249,14 @@ class ClipCaptionModel(nn.Module):
             the output of language model
         """
         caption_embeddings = self.word_embed(caption_tokens)
+        if self.use_ilr and neighbor_features is not None:
+            continuous_prompt = feature_aggregation(
+                target_feat=continuous_prompt,
+                neighbor_feats=neighbor_features,
+                w1=self.ilr_w1,
+                w2=self.ilr_w2,
+                noise_std=self.ilr_noise_std
+            )
         continuous_embeddings = self.mapping_network(continuous_prompt).view(-1, self.continuous_length, self.gpt_hidden_size) # (b, continuous_length, gpt_hidden_size)
         if hard_prompts_length is not None:   # with hard prompts
             if self.only_hard_prompt:

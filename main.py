@@ -12,7 +12,8 @@ from CaptionsDataset import collate
 from torch.utils.data import DataLoader
 from CaptionsDataset import CaptionsDataset
 from ClipCap import ClipCaptionModel, ClipCaptionPrefix
-from transformers import AdamW, get_linear_schedule_with_warmup
+from torch.optim import AdamW
+from transformers import get_linear_schedule_with_warmup
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -60,7 +61,7 @@ def train(
         progress = tqdm(total = len(dataloader), desc = output_prefix)
         train_loss_sum = 0
         # training
-        for idx, (captions_clip, captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length) in enumerate(dataloader):
+        for idx, (captions_clip, captions_gpt_tokens, captions_tokens_for_loss, masks, hard_prompts_length, neighbor_feats) in enumerate(dataloader):
             model.zero_grad()
             if not args.using_clip_features:
                 with torch.no_grad():
@@ -73,13 +74,15 @@ def train(
                 continuous_prefix /= continuous_prefix.norm(2, dim = -1, keepdim = True)
             continuous_prefix = noise_injection(continuous_prefix, variance = args.noise_variance, device = args.device)
             captions_gpt_tokens, captions_tokens_for_loss, masks = captions_gpt_tokens.to(device), captions_tokens_for_loss.to(device), masks.to(device)
+            if neighbor_feats is not None:
+                neighbor_feats = neighbor_feats.to(device).float()
 
             with torch.cuda.amp.autocast(enabled = args.use_amp):                
                 if args.using_hard_prompt:
-                    outputs = model(continuous_prefix, captions_gpt_tokens, hard_prompts_length, masks)
+                    outputs = model(continuous_prefix, captions_gpt_tokens, hard_prompts_length, masks, neighbor_feats)
                     logits = outputs.logits # (batch_size, max_length, vocab_size)
                 else:
-                    outputs = model(continuous_prefix, captions_gpt_tokens, mask = masks)
+                    outputs = model(continuous_prefix, captions_gpt_tokens, mask = masks, neighbor_features = neighbor_feats)
                     logits = outputs.logits # (batch_size, max_length, vocab_size)
             captions_tokens_for_loss = captions_tokens_for_loss.masked_fill(captions_tokens_for_loss == tokenizer.eos_token_id, 0)
 
@@ -141,6 +144,12 @@ def main():
     parser.add_argument('--use_amp', action = 'store_true', default = False, help = "whether to use torch.amp to acclerate training")
     parser.add_argument('--disable_random_seed', action = 'store_true', default = False, help = 'set random seed for reproducing')
     parser.add_argument('--random_seed', type = int, default = 30, help = 'set random seed for reproducing')
+    parser.add_argument('--use_ilr', action='store_true', default=False, help='enable ILR feature aggregation before projector')
+    parser.add_argument('--rt_path', type=str, default='', help='retrieved caption json path: {caption:[neighbors]}')
+    parser.add_argument('--k', type=int, default=5, help='number of retrieved neighbors per caption')
+    parser.add_argument('--ilr_w1', type=float, default=0.8, help='weight of target feature in ILR aggregation')
+    parser.add_argument('--ilr_w2', type=float, default=0.2, help='weight of neighbor mean in ILR aggregation')
+    parser.add_argument('--ilr_noise_std', type=float, default=0.0, help='noise std added after ILR fusion')
 
     args = parser.parse_args()
     print(f'args: {vars(args)}')
@@ -158,9 +167,9 @@ def main():
         args = args
     )
     if args.frozen_gpt:
-        model = ClipCaptionPrefix(args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt)
+        model = ClipCaptionPrefix(args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt, use_ilr = args.use_ilr, ilr_w1 = args.ilr_w1, ilr_w2 = args.ilr_w2, ilr_noise_std = args.ilr_noise_std)
     else:
-        model = ClipCaptionModel(args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt)
+        model = ClipCaptionModel(args.continuous_prompt_length, args.clip_project_length, clip_hidden_size, args.num_layers, gpt_type = args.language_model, soft_prompt_first = args.soft_prompt_first, only_hard_prompt = args.only_hard_prompt, use_ilr = args.use_ilr, ilr_w1 = args.ilr_w1, ilr_w2 = args.ilr_w2, ilr_noise_std = args.ilr_noise_std)
     
     train(args, datasets, model, output_dir = args.out_dir, output_prefix = args.prefix)
 
