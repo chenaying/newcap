@@ -15,7 +15,7 @@ import clip
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from sentence_transformers import SentenceTransformer
 
-from ClipCap import ClipCaptionModel
+from ClipCap import ClipCaptionModel, feature_aggregation
 from utils import compose_discrete_prompts
 from utils.detect_utils import retrieve_concepts
 from models.clip_utils import CLIP
@@ -70,24 +70,24 @@ def validation_coco_flickr30k_meacap(
             image_features = encoder.encode_image(image).float()
         
         image_features /= image_features.norm(2, dim = -1, keepdim = True)
-        continuous_embeddings = model.mapping_network(image_features).view(-1, args.continuous_prompt_length, model.gpt_hidden_size)
-        
-        if args.using_hard_prompt:
-            # MeaCap Retrieve-then-Filter module
+
+        use_ilr_inf = getattr(args, 'use_ilr_inference', False)
+        need_retrieval = args.using_hard_prompt or use_ilr_inf
+
+        if need_retrieval:
             if args.using_image_features:
-                # If using pre-extracted features, we need to compute image embeddings for retrieval
-                # Note: This is a simplified approach. For better accuracy, you might want to 
-                # pre-compute image embeddings for the validation set
                 image_path = os.path.join(args.image_folder, image_id)
                 if not os.path.exists(image_path):
                     print(f"Warning: Image not found: {image_path}, skipping...")
                     continue
                 batch_image_embeds = vl_model.compute_image_representation_from_image_path(image_path)
             else:
-                # image_path already computed above
                 batch_image_embeds = vl_model.compute_image_representation_from_image_path(image_path)
 
-            # Retrieve: Find top-K similar memory captions
+            topk_k = args.memory_caption_num
+            if use_ilr_inf:
+                topk_k = max(args.memory_caption_num, getattr(args, 'ilr_k', 5))
+
             if retrieve_on_CPU:
                 batch_image_embeds_cpu = batch_image_embeds.to(cpu_device)
                 clip_score_cpu, _ = vl_model_retrieve.compute_image_text_similarity_via_embeddings(
@@ -98,24 +98,44 @@ def validation_coco_flickr30k_meacap(
                 clip_score, _ = vl_model_retrieve.compute_image_text_similarity_via_embeddings(
                     batch_image_embeds, memory_clip_embeddings
                 )
-            
-            select_memory_ids = clip_score.topk(args.memory_caption_num, dim=-1)[1].squeeze(0)
-            select_memory_captions = [memory_captions[id] for id in select_memory_ids]
 
-            # Filter: Extract key concepts using Retrieve-then-Filter
+            select_memory_ids = clip_score.topk(topk_k, dim=-1)[1].squeeze(0)
+            select_memory_captions = [memory_captions[int(id)] for id in select_memory_ids]
+
+        image_feat_for_projector = image_features
+        if use_ilr_inf:
+            ilr_k = getattr(args, 'ilr_k', 5)
+            idx_ilr = select_memory_ids[:ilr_k]
+            if retrieve_on_CPU:
+                idx_cpu = idx_ilr.cpu()
+                neighbor_stack = memory_clip_embeddings[idx_cpu].to(device).float()
+            else:
+                neighbor_stack = memory_clip_embeddings[idx_ilr].float()
+            neighbor_stack = neighbor_stack.unsqueeze(0)
+            image_feat_for_projector = feature_aggregation(
+                image_features,
+                neighbor_stack,
+                w1=getattr(args, 'ilr_w1', 0.8),
+                w2=getattr(args, 'ilr_w2', 0.2),
+                noise_std=getattr(args, 'ilr_noise_std', 0.0),
+            )
+
+        continuous_embeddings = model.mapping_network(image_feat_for_projector).view(-1, args.continuous_prompt_length, model.gpt_hidden_size)
+
+        if args.using_hard_prompt:
+            caps_for_entity = select_memory_captions[:args.memory_caption_num]
             detected_objects = retrieve_concepts(
                 parser_model=parser_model,
                 parser_tokenizer=parser_tokenizer,
                 wte_model=wte_model,
-                select_memory_captions=select_memory_captions,
+                select_memory_captions=caps_for_entity,
                 image_embeds=batch_image_embeds,
                 device=device
             )
 
-            # Compose discrete prompts (same as original ViECap)
             discrete_tokens = compose_discrete_prompts(tokenizer, detected_objects).unsqueeze(dim = 0).to(args.device)
             discrete_embeddings = model.word_embed(discrete_tokens)
-            
+
             if args.only_hard_prompt:
                 embeddings = discrete_embeddings
             elif args.soft_prompt_first:
@@ -301,6 +321,11 @@ if __name__ == '__main__':
     parser.add_argument("--memory_caption_path", type=str, default='data/memory/coco/memory_captions.json', help='memory bank captions file')
     parser.add_argument("--memory_caption_num", type=int, default=5, help='number of memory captions to retrieve')
     parser.add_argument("--offline_mode", action='store_true', default=False, help='Use offline mode (local_files_only=True)')
+    parser.add_argument('--use_ilr_inference', action='store_true', default=False, help='Fuse image CLIP feat with top-ilr_k memory text CLIP feats before projector (align with training ILR)')
+    parser.add_argument('--ilr_k', type=int, default=5, help='number of neighbors for ILR fusion at inference')
+    parser.add_argument('--ilr_w1', type=float, default=0.8, help='ILR weight on current image feature')
+    parser.add_argument('--ilr_w2', type=float, default=0.2, help='ILR weight on mean neighbor features')
+    parser.add_argument('--ilr_noise_std', type=float, default=0.0, help='Gaussian noise after ILR fusion at inference (usually 0 for eval)')
     
     args = parser.parse_args()
     print('args: {}\n'.format(vars(args)))
